@@ -1,0 +1,39 @@
+services:
+  traefik:
+    image: traefik:v3.7
+    container_name: traefik
+    environment:
+      - DOCKER_API_VERSION=1.41
+    command:
+      - --providers.docker=true
+      - --providers.docker.endpoint=unix:///var/run/docker.sock
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=admin@example.com
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge=true
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    restart: unless-stopped
+
+  base64api:
+    image: base64api:latest
+    container_name: base64api
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.base64api.rule=Host(`api.example.com`)
+      - traefik.http.routers.base64api.entrypoints=websecure
+      - traefik.http.routers.base64api.tls=true
+      - traefik.http.routers.base64api.tls.certresolver=le
+      - traefik.http.services.base64api.loadbalancer.server.port=8000
+      - traefik.http.routers.base64api-http.rule=Host(`api.example.com`)
+      - traefik.http.routers.base64api-http.entrypoints=web
+      - traefik.http.routers.base64api-http.middlewares=redirect-to-https
+      - traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https
+    restart: unless-stopped
