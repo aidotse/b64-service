@@ -18,6 +18,7 @@ uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 - `GET /health`
 - `POST /convert` (multipart form field name: `file`)
+- `POST /convert-url` (JSON body containing a public JPG or PNG URL)
 
 ## Example request
 
@@ -27,6 +28,18 @@ curl -X POST "http://127.0.0.1:8000/convert" \
 ```
 
 Important: use `@` before the file path in `-F`. Without `@`, curl sends plain text instead of a file upload.
+
+## Convert from image URL
+
+Send a public JPG or PNG URL when the caller cannot upload a file directly:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/convert-url" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/image.jpg"}'
+```
+
+The endpoint accepts `http` and `https` URLs, follows no redirects, and limits downloaded images to 10 MiB.
 
 ## Example response
 
