@@ -1,10 +1,15 @@
 import base64
+import logging
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from pydantic import AnyHttpUrl, BaseModel
+
+logger = logging.getLogger("base64api")
 
 app = FastAPI(title="Image to Base64 API", version="0.1.0")
 
@@ -17,24 +22,70 @@ class ImageUrlRequest(BaseModel):
     url: AnyHttpUrl
 
 
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "-"
+
+
+def log_payload(request: Request, endpoint: str, content_type: str, data: bytes, **extra: str) -> None:
+    details = " ".join(f"{key}={value!r}" for key, value in extra.items())
+    logger.info(
+        "%s client=%s ua=%r content_type=%r size=%d head=%s %s",
+        endpoint,
+        client_ip(request),
+        request.headers.get("user-agent"),
+        content_type,
+        len(data),
+        data[:16].hex(),
+        details,
+    )
+
+
+@app.exception_handler(HTTPException)
+async def log_http_exception(request: Request, exc: HTTPException):
+    logger.warning(
+        "%s %s rejected client=%s status=%d detail=%r",
+        request.method,
+        request.url.path,
+        client_ip(request),
+        exc.status_code,
+        exc.detail,
+    )
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def log_validation_error(request: Request, exc: RequestValidationError):
+    logger.warning(
+        "%s %s invalid request client=%s content_type=%r errors=%.500s",
+        request.method,
+        request.url.path,
+        client_ip(request),
+        request.headers.get("content-type"),
+        exc.errors(),
+    )
+    return await request_validation_exception_handler(request, exc)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.post("/convert")
-async def convert_image(file: UploadFile = File(...)) -> dict[str, str]:
+async def convert_image(request: Request, file: UploadFile = File(...)) -> dict[str, str]:
+    data = await file.read()
+    content_type = (file.content_type or "").lower()
+    log_payload(request, "convert", content_type, data, filename=file.filename or "")
+
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing file name")
 
-    content_type = (file.content_type or "").lower()
     if content_type not in ALLOWED_TYPES:
         raise HTTPException(
             status_code=415,
             detail="Only JPG and PNG files are supported",
         )
 
-    data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
@@ -49,11 +100,6 @@ async def convert_image(file: UploadFile = File(...)) -> dict[str, str]:
 @app.post("/convert-raw")
 async def convert_image_raw(request: Request) -> dict[str, str]:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type not in ALLOWED_TYPES:
-        raise HTTPException(
-            status_code=415,
-            detail="Content-Type must be image/png or image/jpeg",
-        )
 
     content_length = request.headers.get("content-length")
     if content_length and int(content_length) > MAX_IMAGE_SIZE:
@@ -64,6 +110,14 @@ async def convert_image_raw(request: Request) -> dict[str, str]:
         data.extend(chunk)
         if len(data) > MAX_IMAGE_SIZE:
             raise HTTPException(status_code=413, detail="Image exceeds 10 MiB limit")
+
+    log_payload(request, "convert-raw", content_type, bytes(data))
+
+    if content_type not in ALLOWED_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Content-Type must be image/png or image/jpeg",
+        )
 
     if not data:
         raise HTTPException(status_code=400, detail="Request body is empty")
@@ -87,6 +141,7 @@ async def inspect_request(request: Request) -> dict[str, object]:
     if len(body) > MAX_IMAGE_SIZE:
         raise HTTPException(status_code=413, detail="Body exceeds 10 MiB limit")
 
+    log_payload(request, "inspect", request.headers.get("content-type", ""), body)
     return {
         "content_type": request.headers.get("content-type"),
         "size_bytes": len(body),
@@ -98,8 +153,9 @@ async def inspect_request(request: Request) -> dict[str, object]:
 
 
 @app.post("/convert-url")
-async def convert_image_url(request: ImageUrlRequest) -> dict[str, str]:
-    image_url = str(request.url)
+async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[str, str]:
+    image_url = str(payload.url)
+    logger.info("convert-url client=%s ua=%r url=%r", client_ip(request), request.headers.get("user-agent"), image_url)
 
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
@@ -110,7 +166,7 @@ async def convert_image_url(request: ImageUrlRequest) -> dict[str, str]:
                 if content_type not in ALLOWED_TYPES:
                     raise HTTPException(
                         status_code=415,
-                        detail="URL must point to a JPG or PNG image",
+                        detail=f"URL must point to a JPG or PNG image (got {content_type or 'no content type'})",
                     )
 
                 content_length = response.headers.get("content-length")
@@ -132,9 +188,11 @@ async def convert_image_url(request: ImageUrlRequest) -> dict[str, str]:
             detail=f"Image host returned HTTP {error.response.status_code}",
         ) from error
     except httpx.HTTPError as error:
+        logger.warning("convert-url download failed url=%r error=%r", image_url, error)
         raise HTTPException(status_code=502, detail="Unable to download image URL") from error
 
     data = b"".join(chunks)
+    log_payload(request, "convert-url", content_type, data, url=image_url)
     if not data:
         raise HTTPException(status_code=400, detail="Downloaded image is empty")
 

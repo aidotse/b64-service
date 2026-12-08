@@ -25,6 +25,9 @@ services:
   base64api:
     image: base64api:latest
     container_name: base64api
+    environment:
+      # Safe only because this service publishes no ports, so Traefik is the sole client.
+      - FORWARDED_ALLOW_IPS=*
     labels:
       - traefik.enable=true
       - traefik.http.routers.base64api.rule=Host(`api.example.com`)
