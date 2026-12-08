@@ -15,6 +15,8 @@ app = FastAPI(title="Image to Base64 API", version="0.1.0")
 
 ALLOWED_TYPES = {"image/jpeg", "image/png"}
 SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+# binary/octet-stream is the S3 default when no type is set on upload.
+GENERIC_BINARY_TYPES = {"application/octet-stream", "binary/octet-stream"}
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 
 
@@ -163,7 +165,7 @@ async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[
                 response.raise_for_status()
 
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
-                if content_type not in ALLOWED_TYPES:
+                if content_type not in ALLOWED_TYPES | GENERIC_BINARY_TYPES:
                     raise HTTPException(
                         status_code=415,
                         detail=f"URL must point to a JPG or PNG image (got {content_type or 'no content type'})",
@@ -195,6 +197,15 @@ async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[
     log_payload(request, "convert-url", content_type, data, url=image_url)
     if not data:
         raise HTTPException(status_code=400, detail="Downloaded image is empty")
+
+    if content_type in GENERIC_BINARY_TYPES:
+        detected = next((mime for mime, sig in SIGNATURES.items() if data.startswith(sig)), None)
+        if detected is None:
+            raise HTTPException(
+                status_code=415,
+                detail=f"URL must point to a JPG or PNG image (got {content_type} that is neither)",
+            )
+        content_type = detected
 
     filename = unquote(Path(urlparse(image_url).path).name) or "image"
     return {
