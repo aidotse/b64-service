@@ -14,61 +14,207 @@ uv sync
 uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-## Endpoints
+## API reference
 
-- `GET /health`
-- `POST /convert` (multipart form field name: `file`)
-- `POST /convert-raw` (raw image bytes as the request body)
-- `POST /convert-url` (JSON body containing a public JPG or PNG URL)
+| Method | Path | Input | Purpose |
+|---|---|---|---|
+| `GET` | `/health` | none | Liveness check |
+| `POST` | `/convert` | multipart form, field `file` | Convert an uploaded file |
+| `POST` | `/convert-raw` | raw image bytes as the body | Convert a blob sent as the body |
+| `POST` | `/convert-url` | JSON `{"url": "..."}` | Download an image by URL and convert it |
+| `POST` | `/inspect` | any body | Temporary diagnostics: show what the service received |
 
-## Example request
+All conversion endpoints accept only JPG and PNG, up to 10 MiB.
+
+The examples use a shell variable for the service address:
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/convert" \
-  -F "file=@/absolute/path/to/image.jpg"
+API="https://<api-host>"   # or http://127.0.0.1:8000 when running locally
 ```
 
-Important: use `@` before the file path in `-F`. Without `@`, curl sends plain text instead of a file upload.
+Call the HTTPS address directly. Behind Traefik, plain HTTP answers with a `307` redirect instead of the result.
 
-## Convert from raw bytes
+The JavaScript examples use `fetch`, which works in browsers and Node 18+. In Node, read a file into a `Blob` like this:
 
-Send the image bytes directly as the body, with the matching `Content-Type`:
+```js
+import { readFile } from "node:fs/promises";
+
+const blob = new Blob([await readFile("image.png")], { type: "image/png" });
+```
+
+### `GET /health`
+
+Returns `{"status": "ok"}` when the service is running.
 
 ```bash
-curl "https://<api-host>/convert-raw" \
+curl "$API/health"
+```
+
+```js
+const res = await fetch(`${API}/health`);
+console.log(await res.json()); // { status: "ok" }
+```
+
+### `POST /convert`
+
+Upload a file as `multipart/form-data` in a field named `file`.
+
+```bash
+curl "$API/convert" -F "file=@image.png"
+```
+
+Put `@` before the path. Without it, curl sends the file name as text, and the service answers `422 Expected UploadFile`.
+
+```js
+const form = new FormData();
+form.append("file", blob, "image.png");
+
+const res = await fetch(`${API}/convert`, { method: "POST", body: form });
+const { filename, mime_type, base64 } = await res.json();
+```
+
+Don't set the `Content-Type` header yourself here. `fetch` adds it, including the multipart boundary.
+
+Response:
+
+```json
+{
+  "filename": "image.png",
+  "mime_type": "image/png",
+  "base64": "iVBORw0KGgo..."
+}
+```
+
+### `POST /convert-raw`
+
+Send the image bytes as the whole request body, with `Content-Type: image/png` or `image/jpeg`.
+
+```bash
+curl "$API/convert-raw" \
   -H "Content-Type: image/png" \
   --data-binary @image.png
 ```
 
-Binary must not be embedded in a JSON string or otherwise decoded as text; that corrupts the bytes and the request is rejected with `400`.
+Use `--data-binary`, not `-d`. `-d` strips line breaks from the file, which corrupts the image.
 
-## Convert from image URL
-
-Send a public JPG or PNG URL when the caller cannot upload a file directly:
-
-```bash
-curl -X POST "http://127.0.0.1:8000/convert-url" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com/image.jpg"}'
+```js
+const res = await fetch(`${API}/convert-raw`, {
+  method: "POST",
+  headers: { "Content-Type": "image/png" },
+  body: blob, // the Blob or ArrayBuffer itself
+});
+const { mime_type, base64 } = await res.json();
 ```
 
-The endpoint accepts `http` and `https` URLs, follows no redirects, and limits downloaded images to 10 MiB.
+Send the bytes unchanged. Don't call `blob.text()`, `response.text()`, or `TextDecoder` on them, and don't put them inside a JSON object. Decoding binary as text replaces bytes with `�` (U+FFFD), and the service rejects the result with `400 Body is not a valid image/png`.
 
-For a deployment behind the Traefik HTTPS redirect, call the HTTPS URL directly:
-
-```bash
-curl "https://<api-host>/convert-url" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com/image.jpg"}'
-```
-
-## Example response
+Response:
 
 ```json
 {
-  "filename": "image.jpg",
-  "mime_type": "image/jpeg",
-  "base64": "..."
+  "mime_type": "image/png",
+  "base64": "iVBORw0KGgo..."
+}
+```
+
+### `POST /convert-url`
+
+Send a JSON body with an `http` or `https` URL. The service downloads the image and converts it.
+
+```bash
+curl "$API/convert-url" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/image.png"}'
+```
+
+```js
+const res = await fetch(`${API}/convert-url`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ url: "https://example.com/image.png" }),
+});
+const { filename, mime_type, base64 } = await res.json();
+```
+
+How the download behaves:
+- **Content type:** the image host must return `image/png` or `image/jpeg`. It may also return `application/octet-stream` or `binary/octet-stream` if the file starts with a PNG or JPEG signature.
+- **Redirects:** they are not followed. A URL that redirects fails with `502 Image host returned HTTP 302`.
+- **Timeout:** the download times out after 10 seconds.
+- **Pre-signed links:** links such as Freshservice `attachment_url` expire quickly, so call the service right after you get the link.
+
+Response:
+
+```json
+{
+  "filename": "image.png",
+  "mime_type": "image/png",
+  "base64": "iVBORw0KGgo..."
+}
+```
+
+### `POST /inspect`
+
+Temporary diagnostics endpoint. Send exactly what your system would send to a conversion endpoint. It reports what arrived and converts nothing.
+
+```bash
+curl "$API/inspect" \
+  -H "Content-Type: image/png" \
+  --data-binary @image.png
+```
+
+```js
+const res = await fetch(`${API}/inspect`, {
+  method: "POST",
+  headers: { "Content-Type": "image/png" },
+  body: blob,
+});
+console.log(await res.json());
+```
+
+Response for an intact PNG:
+
+```json
+{
+  "content_type": "image/png",
+  "size_bytes": 6342,
+  "first_16_bytes_hex": "89504e470d0a1a0a0000000d49484452",
+  "looks_like_png": true,
+  "looks_like_jpeg": false,
+  "contains_utf8_replacement_char": false
+}
+```
+
+A PNG starts with `89504e47` and a JPEG with `ffd8ff`. If the hex starts with `efbfbd`, or `contains_utf8_replacement_char` is `true`, the sender decoded the image as text before sending it.
+
+### Verify a result
+
+Compare the service output with a local Base64 encoding of the same file:
+
+```bash
+curl -s "$API/convert-raw" -H "Content-Type: image/png" --data-binary @image.png > out.json
+[ "$(jq -r .base64 out.json)" = "$(base64 -w 0 image.png)" ] && echo MATCH || echo MISMATCH
+```
+
+### Errors
+
+Errors return JSON with a `detail` field:
+
+```json
+{ "detail": "Only JPG and PNG files are supported" }
+```
+
+| Status | Meaning |
+|---|---|
+| `400` | Missing file name, empty body or download, or bytes that aren't a valid image of the declared type |
+| `413` | Image larger than 10 MiB |
+| `415` | Not a JPG or PNG; for `/convert-url`, the message includes the content type the host returned |
+| `422` | Malformed request, for example a missing `file` field or a missing or invalid `url` |
+| `502` | `/convert-url` couldn't download the image (unreachable host, timeout, or a non-2xx or redirect response) |
+
+```js
+if (!res.ok) {
+  const { detail } = await res.json();
+  throw new Error(`base64api ${res.status}: ${JSON.stringify(detail)}`);
 }
 ```
 
