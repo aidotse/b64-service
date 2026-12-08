@@ -18,6 +18,7 @@ uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 - `GET /health`
 - `POST /convert` (multipart form field name: `file`)
+- `POST /convert-raw` (raw image bytes as the request body)
 - `POST /convert-url` (JSON body containing a public JPG or PNG URL)
 
 ## Example request
@@ -28,6 +29,18 @@ curl -X POST "http://127.0.0.1:8000/convert" \
 ```
 
 Important: use `@` before the file path in `-F`. Without `@`, curl sends plain text instead of a file upload.
+
+## Convert from raw bytes
+
+Send the image bytes directly as the body, with the matching `Content-Type`:
+
+```bash
+curl "https://<api-host>/convert-raw" \
+  -H "Content-Type: image/png" \
+  --data-binary @image.png
+```
+
+Binary must not be embedded in a JSON string or otherwise decoded as text; that corrupts the bytes and the request is rejected with `400`.
 
 ## Convert from image URL
 
@@ -40,6 +53,14 @@ curl -X POST "http://127.0.0.1:8000/convert-url" \
 ```
 
 The endpoint accepts `http` and `https` URLs, follows no redirects, and limits downloaded images to 10 MiB.
+
+For a deployment behind the Traefik HTTPS redirect, call the HTTPS URL directly:
+
+```bash
+curl "https://<api-host>/convert-url" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/image.jpg"}'
+```
 
 ## Example response
 
