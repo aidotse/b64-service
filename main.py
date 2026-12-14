@@ -7,7 +7,8 @@ import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from pydantic import AnyHttpUrl, BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import AnyHttpUrl, BaseModel, SecretStr, field_validator
 
 logger = logging.getLogger("base64api")
 
@@ -22,6 +23,17 @@ MAX_IMAGE_SIZE = 10 * 1024 * 1024
 
 class ImageUrlRequest(BaseModel):
     url: AnyHttpUrl
+    token: SecretStr | None = None
+
+    @field_validator("token")
+    @classmethod
+    def validate_token(cls, token: SecretStr | None) -> SecretStr | None:
+        if token is not None and (
+            not token.get_secret_value()
+            or any(not 33 <= ord(char) <= 126 for char in token.get_secret_value())
+        ):
+            raise ValueError("Token must contain only printable ASCII characters without spaces")
+        return token
 
 
 def client_ip(request: Request) -> str:
@@ -57,6 +69,16 @@ async def log_http_exception(request: Request, exc: HTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def log_validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == "/convert-url":
+        errors = [
+            {key: error[key] for key in ("type", "loc", "msg") if key in error}
+            for error in exc.errors()
+        ]
+        logger.warning(
+            "%s %s invalid request client=%s errors=%s",
+            request.method, request.url.path, client_ip(request), errors,
+        )
+        return JSONResponse(status_code=422, content={"detail": errors})
     logger.warning(
         "%s %s invalid request client=%s content_type=%r errors=%.500s",
         request.method,
@@ -157,11 +179,14 @@ async def inspect_request(request: Request) -> dict[str, object]:
 @app.post("/convert-url")
 async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[str, str]:
     image_url = str(payload.url)
+    if payload.token is not None and payload.url.scheme != "https":
+        raise HTTPException(status_code=400, detail="A token requires an HTTPS image URL")
+    headers = {"Authorization": f"Bearer {payload.token.get_secret_value()}"} if payload.token else {}
     logger.info("convert-url client=%s ua=%r url=%r", client_ip(request), request.headers.get("user-agent"), image_url)
 
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            async with client.stream("GET", image_url) as response:
+            async with client.stream("GET", image_url, headers=headers) as response:
                 response.raise_for_status()
 
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()

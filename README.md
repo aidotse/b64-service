@@ -136,6 +136,16 @@ const res = await fetch(`${API}/convert-url`, {
 const { filename, mime_type, base64 } = await res.json();
 ```
 
+For an image URL requiring a Bearer access token, include the optional `token` field:
+
+```bash
+jq -n --arg url "https://example.com/image.png" --arg token "$ACCESS_TOKEN" \
+  '{url: $url, token: $token}' | curl "$API/convert-url" \
+  -H "Content-Type: application/json" --data-binary @-
+```
+
+The service sends `Authorization: Bearer <token>` to the image host. A token requires an HTTPS URL; requests without a token also support HTTP. Only provide trusted URLs because the token is sent to the specified host. Freshservice API keys may require a different authentication scheme.
+
 How the download behaves:
 - **Content type:** the image host must return `image/png` or `image/jpeg`. It may also return `application/octet-stream` or `binary/octet-stream` if the file starts with a PNG or JPEG signature.
 - **Redirects:** they are not followed. A URL that redirects fails with `502 Image host returned HTTP 302`.
