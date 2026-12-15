@@ -148,7 +148,7 @@ The service sends `Authorization: Bearer <token>` to the image host. A token req
 
 How the download behaves:
 - **Content type:** the image host must return `image/png` or `image/jpeg`. It may also return `application/octet-stream` or `binary/octet-stream` if the file starts with a PNG or JPEG signature.
-- **Redirects:** they are not followed. A URL that redirects fails with `502 Image host returned HTTP 302`.
+- **Redirects:** up to 5 are followed, for example from a Freshservice `/api/v2/attachments/<id>` URL to its storage link. The token is sent only to the original host and is dropped when a redirect leads to a different host.
 - **Timeout:** the download times out after 10 seconds.
 - **Pre-signed links:** links such as Freshservice `attachment_url` expire quickly, so call the service right after you get the link.
 
@@ -219,7 +219,7 @@ Errors return JSON with a `detail` field:
 | `413` | Image larger than 10 MiB |
 | `415` | Not a JPG or PNG; for `/convert-url`, the message includes the content type the host returned |
 | `422` | Malformed request, for example a missing `file` field or a missing or invalid `url` |
-| `502` | `/convert-url` couldn't download the image (unreachable host, timeout, or a non-2xx or redirect response) |
+| `502` | `/convert-url` couldn't download the image (unreachable host, timeout, a non-2xx response, or more than 5 redirects) |
 
 ```js
 if (!res.ok) {

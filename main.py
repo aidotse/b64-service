@@ -1,7 +1,7 @@
 import base64
 import logging
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -19,6 +19,7 @@ SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
 # binary/octet-stream is the S3 default when no type is set on upload.
 GENERIC_BINARY_TYPES = {"application/octet-stream", "binary/octet-stream"}
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
+MAX_REDIRECTS = 5
 
 
 class ImageUrlRequest(BaseModel):
@@ -38,6 +39,11 @@ class ImageUrlRequest(BaseModel):
 
 def client_ip(request: Request) -> str:
     return request.client.host if request.client else "-"
+
+
+# Query strings are dropped because pre-signed URLs carry their signature there.
+def url_without_query(url: httpx.URL) -> str:
+    return f"{url.scheme}://{url.host}{url.path}"
 
 
 def log_payload(request: Request, endpoint: str, content_type: str, data: bytes, **extra: str) -> None:
@@ -182,11 +188,26 @@ async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[
     if payload.token is not None and payload.url.scheme != "https":
         raise HTTPException(status_code=400, detail="A token requires an HTTPS image URL")
     headers = {"Authorization": f"Bearer {payload.token.get_secret_value()}"} if payload.token else {}
-    logger.info("convert-url client=%s ua=%r url=%r", client_ip(request), request.headers.get("user-agent"), image_url)
+    logger.info(
+        "convert-url client=%s ua=%r url=%r token=%s",
+        client_ip(request),
+        request.headers.get("user-agent"),
+        image_url,
+        "yes" if payload.token else "no",
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        # httpx drops the Authorization header when a redirect leaves the original origin.
+        async with httpx.AsyncClient(
+            timeout=10.0, follow_redirects=True, max_redirects=MAX_REDIRECTS
+        ) as client:
             async with client.stream("GET", image_url, headers=headers) as response:
+                if response.history:
+                    hops = " -> ".join(
+                        f"{hop.status_code} {url_without_query(hop.url)}" for hop in response.history
+                    )
+                    logger.info("convert-url redirected %s -> %s", hops, url_without_query(response.url))
+                final_url = response.url
                 response.raise_for_status()
 
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
@@ -232,7 +253,7 @@ async def convert_image_url(request: Request, payload: ImageUrlRequest) -> dict[
             )
         content_type = detected
 
-    filename = unquote(Path(urlparse(image_url).path).name) or "image"
+    filename = unquote(Path(final_url.path).name) or "image"
     return {
         "filename": filename,
         "mime_type": content_type,
